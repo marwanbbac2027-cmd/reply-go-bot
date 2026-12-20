@@ -1,0 +1,13 @@
+{
+  "name": "reply-go-bot",
+  "version": "1.0.0",
+  "description": "Messenger webhook that sends one fixed reply per incoming message.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
