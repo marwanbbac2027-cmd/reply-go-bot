@@ -22,7 +22,8 @@ Automatic reply:
 - Reply text can be changed with the "AUTO_REPLY_TEXT" environment variable.
 - Prevents duplicate replies by remembering message IDs ("mid") in memory for 24 hours.
 - Skips messages outside the standard 24-hour messaging window.
-- Allows retry when sending a reply fails.
+- Retries a failed reply internally, for temporary errors only (see "Sending, retries and failures").
+- Stops gracefully on SIGTERM (see "Graceful shutdown").
 - Does not save message contents or user IDs.
 - Does not require a database or external npm dependencies.
 
@@ -52,6 +53,7 @@ Variable| Description| Source
 "PAGE_ACCESS_TOKEN"| Facebook Page access token| Meta Messenger API Settings
 "PORT"| HTTP server port| Railway or hosting provider
 "AUTO_REPLY_TEXT"| Optional. The fixed reply sent for every eligible message (max 2000 characters)| Set by the developer
+"SHUTDOWN_GRACE_MS"| Optional. Milliseconds to wait for in-flight replies on SIGTERM (default 8000)| Set by the developer
 
 Changing the reply text
 
@@ -59,6 +61,8 @@ Changing the reply text
 - If the variable is missing, empty, or longer than 2000 characters, the built-in default reply is used.
 - The same text is sent for every eligible incoming message. It does not depend on the message content.
 - The startup log shows only whether the text came from the variable or the default, and its length.
+- Arabic text, symbols and emoji are sent as-is. For a line break, enter a real new line in the variable value. A literal backslash followed by n is NOT converted and would be sent as those two characters.
+- The application does not read a ".env" file. Set the variables in the hosting panel or in your shell (Node 20.6+ can also use "node --env-file=.env src/index.js").
 
 Important
 
@@ -66,6 +70,35 @@ Important
 - "VERIFY_TOKEN" must match the value entered in Meta's webhook configuration.
 - Never commit secrets to GitHub.
 - Never expose access tokens in logs, screenshots, or public documentation.
+
+Sending, retries and failures
+
+Meta receives "200 OK" before the reply is sent, so Meta does NOT redeliver an event whose reply failed. The bot therefore retries by itself, within these fixed limits:
+
+- Each Graph API request times out after 10 seconds.
+- At most 3 attempts per message (the first try plus up to 2 retries), waiting 0.5 s and then 1 s between attempts.
+- Retried (temporary): network errors, timeouts, HTTP 5xx and HTTP 429.
+- Not retried (permanent): other 4xx errors, such as an expired or invalid token or a message outside the messaging window.
+- If all attempts fail, that reply is lost. It is not queued or retried later.
+
+Log events (JSON lines, never message text, user IDs or tokens):
+
+Event| Meaning
+"replied"| Reply sent. "attempts" shows how many tries were needed.
+"send_retry"| A temporary failure, about to retry. Fields: "attempt", "error", "status", "code", "subcode".
+"send_failed"| Gave up. Fields: "error", "transient", "attempts", "status", "code", "subcode".
+
+"code" and "subcode" are Meta's numeric "error.code" and "error.error_subcode" (for example 190 means an invalid or expired access token). Meta's error message text is never logged.
+
+Graceful shutdown
+
+On SIGTERM or SIGINT the bot stops accepting new deliveries, lets replies already in progress finish (up to "SHUTDOWN_GRACE_MS", default 8 seconds), then exits.
+
+- Exit code 0: everything finished. Log event "shutdown_complete".
+- Exit code 1: some replies were still running when the wait ended. Log event "shutdown_forced" with the number pending. Those replies are lost.
+- A delivery that reaches the server while it is shutting down gets "503", so Meta retries it later.
+- Duplicate protection lives in memory only. After a restart it starts empty, so Meta redelivering an old event can produce a second reply.
+- Use a single instance. Several instances do not share duplicate protection.
 
 4. Meta Developers Configuration
 

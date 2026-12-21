@@ -14,6 +14,7 @@ async function start(deps = {}) {
     fetch: async (u, o) => { calls.push({ url: u, opts: o }); return impl(u, o); },
     log: (e) => logs.push(e),
     now: deps.now,
+    sleep: async () => {}, // no real retry delays in tests
   });
   await new Promise((r) => app.server.listen(0, r));
   const base = `http://127.0.0.1:${app.server.address().port}`;
@@ -81,14 +82,14 @@ test('skips messages older than the 24h window', async () => {
   await s.close();
 });
 
-test('logs never contain message text or tokens; failed send can be retried', async () => {
+test('a transient failure is retried internally; logs never contain message text or tokens', async () => {
+  // Meta already got a 200, so it will not redeliver: the retry must happen in-process.
   let n = 0;
   const s = await start({ fetch: async () => (++n === 1 ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
   await post(s.base, evt('m3'));
   await wait();
-  await post(s.base, evt('m3'));
-  await wait();
-  assert.equal(s.calls.length, 2);
+  assert.equal(s.calls.length, 2); // 1 failure + 1 successful retry
+  assert.deepEqual(s.logs.map((l) => l.event).filter((e) => e !== 'ignored'), ['send_retry', 'replied']);
   const all = JSON.stringify(s.logs);
   assert.ok(!all.includes('hi"') && !all.includes('TOKEN') && !all.includes('U1'));
   await s.close();
@@ -109,6 +110,7 @@ async function startWith(config) {
   const app = createApp({ ...cfg, ...config }, {
     fetch: async (u, o) => { calls.push({ url: u, opts: o }); return { ok: true, status: 200 }; },
     log: (e) => logs.push(e),
+    sleep: async () => {},
   });
   await new Promise((r) => app.server.listen(0, r));
   const base = `http://127.0.0.1:${app.server.address().port}`;
