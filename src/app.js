@@ -2,8 +2,9 @@
 const http = require('http');
 const { verifySignature } = require('./signature');
 const { Dedupe } = require('./dedupe');
+const { DEFAULT_REPLY_TEXT, resolveReplyText } = require('./reply-text');
 
-const REPLY_TEXT = 'شكراً لتواصلك معنا، سنكون سعداء بمساعدتك.';
+const REPLY_TEXT = DEFAULT_REPLY_TEXT;
 const WINDOW_MS = 24 * 60 * 60 * 1000; // Messenger standard messaging window
 const MAX_BODY = 1024 * 1024;
 
@@ -14,6 +15,8 @@ function defaultLog(entry) {
 
 function createApp(config, deps = {}) {
   const { verifyToken, appSecret, pageAccessToken, apiVersion = 'v21.0' } = config;
+  // Same fixed reply for every eligible message; configurable via AUTO_REPLY_TEXT.
+  const replyText = resolveReplyText(config.replyText).text;
   const log = deps.log || defaultLog;
   const fetchFn = deps.fetch || globalThis.fetch;
   const now = deps.now || Date.now;
@@ -29,7 +32,7 @@ function createApp(config, deps = {}) {
       body: JSON.stringify({
         messaging_type: 'RESPONSE',
         recipient: { id: psid },
-        message: { text: REPLY_TEXT },
+        message: { text: replyText },
       }),
     });
     if (!res.ok) {
@@ -39,7 +42,7 @@ function createApp(config, deps = {}) {
     }
   }
 
-  async function handleEvent(ev) {
+  async function handleEvent(ev, pageId) {
     const msg = ev && ev.message;
     if (!msg) {
       log({ event: 'ignored', reason: ev && ev.postback ? 'postback' : 'not_a_message' });
@@ -48,6 +51,10 @@ function createApp(config, deps = {}) {
     if (msg.is_echo) return log({ event: 'ignored', reason: 'echo' });
     const psid = ev.sender && ev.sender.id;
     if (!psid || !msg.mid) return log({ event: 'ignored', reason: 'missing_ids' });
+    // Never answer the Page itself (prevents reply loops even if is_echo is absent).
+    if ((pageId && psid === String(pageId)) || (ev.recipient && ev.recipient.id === psid)) {
+      return log({ event: 'ignored', reason: 'own_message' });
+    }
     if (typeof ev.timestamp === 'number' && now() - ev.timestamp > WINDOW_MS) {
       return log({ event: 'skipped', reason: 'outside_24h_window' });
     }
@@ -119,7 +126,7 @@ function createApp(config, deps = {}) {
         send(200, 'EVENT_RECEIVED'); // acknowledge fast; process afterwards
         for (const entry of payload.entry || []) {
           for (const ev of entry.messaging || []) {
-            await handleEvent(ev).catch((e) => log({ event: 'handler_error', error: e.message }));
+            await handleEvent(ev, entry.id).catch((e) => log({ event: 'handler_error', error: e.message }));
           }
         }
         return;
@@ -132,7 +139,7 @@ function createApp(config, deps = {}) {
     }
   });
 
-  return { server, dedupe, REPLY_TEXT };
+  return { server, dedupe, REPLY_TEXT: replyText };
 }
 
 module.exports = { createApp, REPLY_TEXT };

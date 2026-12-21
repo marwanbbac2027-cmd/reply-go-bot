@@ -18,6 +18,8 @@ Automatic reply:
 - Verifies "X-Hub-Signature-256" using HMAC-SHA256 and the Meta App Secret.
 - Uses constant-time signature comparison.
 - Ignores message echoes, postbacks, delivery receipts, and read receipts.
+- Never replies to messages sent by the Page itself (no reply loops).
+- Reply text can be changed with the "AUTO_REPLY_TEXT" environment variable.
 - Prevents duplicate replies by remembering message IDs ("mid") in memory for 24 hours.
 - Skips messages outside the standard 24-hour messaging window.
 - Allows retry when sending a reply fails.
@@ -49,6 +51,14 @@ Variable| Description| Source
 "APP_SECRET"| Meta application secret| Meta App Settings → Basic
 "PAGE_ACCESS_TOKEN"| Facebook Page access token| Meta Messenger API Settings
 "PORT"| HTTP server port| Railway or hosting provider
+"AUTO_REPLY_TEXT"| Optional. The fixed reply sent for every eligible message (max 2000 characters)| Set by the developer
+
+Changing the reply text
+
+- Set "AUTO_REPLY_TEXT" in Railway (Variables tab), then redeploy or restart the service.
+- If the variable is missing, empty, or longer than 2000 characters, the built-in default reply is used.
+- The same text is sent for every eligible incoming message. It does not depend on the message content.
+- The startup log shows only whether the text came from the variable or the default, and its length.
 
 Important
 

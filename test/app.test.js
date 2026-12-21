@@ -99,3 +99,96 @@ test('non-page object returns 404', async () => {
   assert.equal((await post(s.base, { object: 'user', entry: [] })).status, 404);
   await s.close();
 });
+
+// ---- AUTO_REPLY_TEXT, consecutive messages, own-message guard ----
+const { resolveReplyText, DEFAULT_REPLY_TEXT } = require('../src/reply-text');
+
+async function startWith(config) {
+  const calls = [];
+  const logs = [];
+  const app = createApp({ ...cfg, ...config }, {
+    fetch: async (u, o) => { calls.push({ url: u, opts: o }); return { ok: true, status: 200 }; },
+    log: (e) => logs.push(e),
+  });
+  await new Promise((r) => app.server.listen(0, r));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  return { base, calls, logs, close: () => new Promise((r) => app.server.close(r)) };
+}
+
+test('resolveReplyText: env value, default, whitespace, too long', () => {
+  assert.deepEqual(resolveReplyText('  مرحبا  '), { text: 'مرحبا', source: 'env' });
+  assert.equal(resolveReplyText(undefined).text, DEFAULT_REPLY_TEXT);
+  assert.equal(resolveReplyText('   ').source, 'default');
+  assert.equal(resolveReplyText('x'.repeat(2001)).source, 'default_too_long');
+  assert.equal(resolveReplyText('x'.repeat(2000)).source, 'env');
+});
+
+test('uses the configured reply text for every message', async () => {
+  const s = await startWith({ replyText: 'ردّي المخصص' });
+  await post(s.base, evt('c1'));
+  await post(s.base, evt('c2'));
+  await wait();
+  assert.equal(s.calls.length, 2);
+  for (const c of s.calls) assert.equal(JSON.parse(c.opts.body).message.text, 'ردّي المخصص');
+  await s.close();
+});
+
+test('falls back to the default reply when none is configured', async () => {
+  const s = await startWith({});
+  await post(s.base, evt('d1'));
+  await wait();
+  assert.equal(JSON.parse(s.calls[0].opts.body).message.text, DEFAULT_REPLY_TEXT);
+  await s.close();
+});
+
+test('consecutive distinct messages from the same user each get their own reply', async () => {
+  const s = await start();
+  for (const mid of ['s1', 's2', 's3']) {
+    assert.equal((await post(s.base, evt(mid, { message: { mid, text: 'مرحبا' } }))).status, 200);
+  }
+  await wait();
+  assert.equal(s.calls.length, 3);
+  const texts = s.calls.map((c) => JSON.parse(c.opts.body).message.text);
+  assert.deepEqual(new Set(texts), new Set([REPLY_TEXT]));
+  await s.close();
+});
+
+test('several messages in one webhook delivery are each answered once', async () => {
+  const s = await start();
+  const mk = (mid) => ({ sender: { id: 'U1' }, timestamp: Date.now(), message: { mid, text: 'x' } });
+  await post(s.base, { object: 'page', entry: [{ id: 'PAGE', messaging: [mk('b1'), mk('b2'), mk('b2')] }] });
+  await wait();
+  assert.equal(s.calls.length, 2); // b1, b2; the repeated b2 is a duplicate
+  await s.close();
+});
+
+test('echoes and messages from the Page itself are ignored (no reply loop)', async () => {
+  const s = await start();
+  await post(s.base, { object: 'page', entry: [{ id: 'PAGE', messaging: [
+    { sender: { id: 'PAGE' }, recipient: { id: 'U1' }, timestamp: Date.now(), message: { mid: 'o1', text: 'x' } },
+    { sender: { id: 'U1' }, recipient: { id: 'U1' }, timestamp: Date.now(), message: { mid: 'o2', text: 'x' } },
+    { sender: { id: 'PAGE' }, recipient: { id: 'U1' }, message: { mid: 'o3', is_echo: true, text: 'x' } },
+  ] }] });
+  await wait();
+  assert.equal(s.calls.length, 0);
+  await s.close();
+});
+
+test('a valid message still gets a reply when entry.id is present', async () => {
+  const s = await start();
+  await post(s.base, { object: 'page', entry: [{ id: 'PAGE', messaging: [
+    { sender: { id: 'U1' }, recipient: { id: 'PAGE' }, timestamp: Date.now(), message: { mid: 'v1', text: 'x' } },
+  ] }] });
+  await wait();
+  assert.equal(s.calls.length, 1);
+  await s.close();
+});
+
+test('signature check is still enforced with a custom reply text', async () => {
+  const s = await startWith({ replyText: 'مخصص' });
+  assert.equal((await post(s.base, evt('z1'), 'sha256=' + 'b'.repeat(64))).status, 403);
+  assert.equal((await post(s.base, evt('z1'), '')).status, 403);
+  await wait();
+  assert.equal(s.calls.length, 0);
+  await s.close();
+});
