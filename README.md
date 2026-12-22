@@ -202,3 +202,54 @@ Jurisdiction: People's Democratic Republic of Algeria
 ---
 
 Reply Go Bot — Automated Messenger Replies
+
+---
+
+Reply Go Platform: dashboard and visual Flow Builder
+
+The same process now also serves a private single-admin dashboard (Arabic RTL / French, dark mode, phone and desktop) with a drag-and-drop flow editor. The webhook and the fixed-reply behaviour above are unchanged: if no active flow matches a message, the fixed reply is still sent (this fallback can be turned off in Settings). To run the old bot exactly as before, set "DISABLE_PLATFORM=1".
+
+Run locally
+
+1. Node.js 22.13 or newer is required (the database is the built-in "node:sqlite", currently flagged experimental by Node; no npm packages are needed).
+2. Set the variables (see ".env.example"; the app does not read ".env" by itself), for example:
+
+   VERIFY_TOKEN=... APP_SECRET=... ADMIN_PASSWORD=<at least 10 characters> npm start
+
+3. Open http://localhost:3000/app/ and sign in with user "admin" (or ADMIN_USERNAME) and ADMIN_PASSWORD.
+
+PAGE_ACCESS_TOKEN is optional in platform mode: a Page connected through Facebook Login is used first, otherwise the variable is used.
+
+Architecture (all in this repository)
+
+- Frontend: "public/" (plain JavaScript modules, no build step, no inline scripts, strict CSP). The editor never receives secrets.
+- Backend API: "src/api/" (JSON under /api, session cookie HttpOnly + SameSite=Lax, CSRF token on every write, login rate limiting, input validation).
+- Flow Engine: "src/flow/engine.js" (pure executor, no network or database), node types in "src/flow/nodes.js" (add a type there: normalize, check, handles, run), validation in "src/flow/validate.js", orchestration in "src/flow/runner.js".
+- Messenger integration: "src/messenger.js" (Send API with timeout and bounded retries; shared by the fixed reply and the flows) and "src/app.js" (webhook).
+- Database: "src/db.js" + "migrations/*.sql" (applied in order inside transactions, checksums recorded), queries in "src/store.js".
+
+Node types: Start/Trigger (optional keyword filter), Text Message, Condition (contains / equals / starts with / ends with / any word / all words, combined with AND/OR, True and False outputs), Delay (1 s to 23 h), Random (weighted paths), Action (typing indicator, mark as seen), End.
+
+Rules of execution
+
+- One flow runs per message. Active flows are tried in priority order (reorder them in the Flows page); the flow marked "default" is tried last. A flow may be limited to one connected Page.
+- A run is limited to 50 steps and 10 sent messages. Loops are rejected at activation.
+- A flow with validation errors cannot be activated; saving an active flow that becomes invalid pauses it.
+- Each Messenger message id is processed once (durable de-duplication, only a hash is stored for 24 h).
+- Delay does not block the webhook. The run waits in the database and a timer resumes it, also after a restart. If the service was stopped in the middle of a step, that run is marked "interrupted" and not repeated (at-most-once, so no duplicate messages). A resumed run outside Messenger's 24-hour window is failed, not sent.
+- Test Mode simulates a flow in the server without contacting Facebook (delays are skipped). Real sending exists only as an explicit, confirmed "test send" on a connected Page.
+
+Data stored (also see the published privacy policy, which must be updated before going live with this version)
+
+- Flows, settings, Pages, admin account (scrypt hash), sessions (hash of the token).
+- Run history and error log: outcomes and short codes only; no message text and no user id. Kept 30 days.
+- While a run is waiting on a Delay: the sender id and message text, AES-256-GCM encrypted, erased when the run ends.
+- Page access tokens: AES-256-GCM encrypted, never returned by the API.
+
+Persistence on Railway (not set up here)
+
+The database is one file ("DB_PATH", default "./data/replygo.db"). On Railway attach a Volume and point DB_PATH to it (for example /data/replygo.db), otherwise data is lost at every deploy. Set ENCRYPTION_KEY (64 hex characters) so stored tokens do not depend on APP_SECRET, and COOKIE_SECURE=1 behind HTTPS.
+
+Facebook Login (connect a Page)
+
+Set FB_APP_ID and FB_REDIRECT_URI (https://YOUR-HOST/api/facebook/callback, also listed as a valid OAuth redirect URI in the Meta app). The default permissions requested are pages_show_list and pages_messaging. This does not replace Meta App Review or Business Verification: in Development mode only people with a role in the app can use it. This code path is covered by tests with a mocked Graph API only; it has not been tried against real Meta.

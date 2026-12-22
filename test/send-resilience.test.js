@@ -204,7 +204,7 @@ test('SIGTERM: the real process stops cleanly (exit code 0) and logs the shutdow
     const srv = net.createServer().listen(0, () => { const p = srv.address().port; srv.close(() => resolve(p)); });
   });
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'index.js')], {
-    env: { PATH: process.env.PATH, PORT: String(port), VERIFY_TOKEN: 'v', APP_SECRET: 's', PAGE_ACCESS_TOKEN: 'p' },
+    env: { PATH: process.env.PATH, PORT: String(port), VERIFY_TOKEN: 'v', APP_SECRET: 's', PAGE_ACCESS_TOKEN: 'p', DB_PATH: ':memory:' },
   });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });

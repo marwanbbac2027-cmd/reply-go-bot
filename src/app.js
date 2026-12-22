@@ -3,45 +3,13 @@ const http = require('http');
 const { verifySignature } = require('./signature');
 const { Dedupe } = require('./dedupe');
 const { DEFAULT_REPLY_TEXT, resolveReplyText } = require('./reply-text');
+const { createMessenger, SEND_TIMEOUT_MS, MAX_ATTEMPTS, RETRY_BASE_MS } = require('./messenger');
 
 const REPLY_TEXT = DEFAULT_REPLY_TEXT;
 const WINDOW_MS = 24 * 60 * 60 * 1000; // Messenger standard messaging window
 const MAX_BODY = 1024 * 1024;
 
-// Send API resilience (fixed, documented in README).
-const SEND_TIMEOUT_MS = 10 * 1000; // per Graph API request
-const MAX_ATTEMPTS = 3; // 1 try + up to 2 retries, transient errors only
-const RETRY_BASE_MS = 500; // delays: 500 ms, then 1000 ms
 const DEFAULT_SHUTDOWN_GRACE_MS = 8 * 1000;
-
-// Error from one Send API attempt. Carries only safe, content-free fields.
-class SendError extends Error {
-  constructor(message, { kind, status, code, subcode, transient }) {
-    super(message);
-    this.kind = kind; // 'timeout' | 'network' | 'http'
-    this.status = status;
-    this.code = code; // Meta error.code
-    this.subcode = subcode; // Meta error.error_subcode
-    this.transient = transient;
-  }
-}
-
-// Reads ONLY numeric error.code / error.error_subcode from a Graph error body.
-// The message text and everything else in the body are deliberately ignored.
-async function readMetaError(res) {
-  try {
-    if (typeof res.json !== 'function') return {};
-    const e = (await res.json()).error;
-    return {
-      code: Number.isInteger(e && e.code) ? e.code : undefined,
-      subcode: Number.isInteger(e && e.error_subcode) ? e.error_subcode : undefined,
-    };
-  } catch {
-    return {};
-  }
-}
-
-const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function defaultLog(entry) {
   // Structured, content-free logging: never include message text or tokens.
@@ -56,73 +24,20 @@ function createApp(config, deps = {}) {
   const fetchFn = deps.fetch || globalThis.fetch;
   const now = deps.now || Date.now;
   const dedupe = deps.dedupe || new Dedupe({ now });
-  const sleep = deps.sleep || defaultSleep;
-  const sendTimeoutMs = config.sendTimeoutMs || SEND_TIMEOUT_MS;
-  const maxAttempts = config.maxAttempts || MAX_ATTEMPTS;
-  const retryBaseMs = config.retryBaseMs === undefined ? RETRY_BASE_MS : config.retryBaseMs;
+  const messenger = createMessenger({
+    fetch: fetchFn,
+    apiVersion,
+    sendTimeoutMs: config.sendTimeoutMs,
+    maxAttempts: config.maxAttempts,
+    retryBaseMs: config.retryBaseMs,
+    sleep: deps.sleep,
+    log,
+  });
+  // Optional platform (flows + dashboard). Without it the bot behaves exactly as before.
+  const platform = deps.platform || null;
   const inflight = new Set(); // event batches still being processed
   let draining = false;
   let shutdownPromise = null;
-
-  // One Send API attempt. Throws SendError (never leaks message text or tokens).
-  async function sendOnce(psid) {
-    let res;
-    try {
-      res = await fetchFn(`https://graph.facebook.com/${apiVersion}/me/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${pageAccessToken}`,
-        },
-        body: JSON.stringify({
-          messaging_type: 'RESPONSE',
-          recipient: { id: psid },
-          message: { text: replyText },
-        }),
-        signal: AbortSignal.timeout(sendTimeoutMs),
-      });
-    } catch (e) {
-      const timedOut = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
-      throw new SendError(timedOut ? 'send_api_timeout' : 'send_api_network_error', {
-        kind: timedOut ? 'timeout' : 'network',
-        transient: true,
-      });
-    }
-    if (!res.ok) {
-      const meta = await readMetaError(res);
-      throw new SendError(`send_api_http_${res.status}`, {
-        kind: 'http',
-        status: res.status,
-        ...meta,
-        // Only server-side/rate-limit statuses are retried; 4xx (bad/expired token,
-        // outside the messaging window, permissions...) are permanent.
-        transient: res.status >= 500 || res.status === 429,
-      });
-    }
-  }
-
-  // Sends with bounded retries. Returns the number of attempts used on success.
-  async function sendReply(psid) {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await sendOnce(psid);
-        return attempt;
-      } catch (e) {
-        if (!(e instanceof SendError)) throw e;
-        e.attempts = attempt;
-        if (!e.transient || attempt >= maxAttempts) throw e;
-        log({
-          event: 'send_retry',
-          attempt,
-          error: e.message,
-          status: e.status,
-          code: e.code,
-          subcode: e.subcode,
-        });
-        await sleep(retryBaseMs * 2 ** (attempt - 1));
-      }
-    }
-  }
 
   async function handleEvent(ev, pageId) {
     const msg = ev && ev.message;
@@ -141,14 +56,39 @@ function createApp(config, deps = {}) {
       return log({ event: 'skipped', reason: 'outside_24h_window' });
     }
     if (!dedupe.claim(msg.mid)) return log({ event: 'skipped', reason: 'duplicate' });
+    let token = pageAccessToken;
+    let text = replyText;
+    if (platform) {
+      // Flow engine first; the fixed reply below is only the fallback.
+      let r;
+      try {
+        r = await platform.onMessage({
+          pageId: pageId == null ? null : String(pageId),
+          psid,
+          mid: msg.mid,
+          text: typeof msg.text === 'string' ? msg.text : '',
+          timestamp: typeof ev.timestamp === 'number' ? ev.timestamp : now(),
+        });
+      } catch (e) {
+        log({ event: 'platform_error', error: e.message });
+        r = { handled: true };
+      }
+      if (r.handled) return log({ event: 'flow_handled', reason: r.reason });
+      const fb = platform.fallback(pageId == null ? null : String(pageId));
+      if (!fb.enabled) return log({ event: 'skipped', reason: 'no_flow_match' });
+      if (fb.token) token = fb.token;
+      if (fb.text) text = fb.text;
+    }
     try {
-      const attempts = await sendReply(psid);
+      const attempts = await messenger.sendText(token, psid, text);
+      if (platform) platform.recordFallback(pageId == null ? null : String(pageId), true);
       log({ event: 'replied', attempts });
     } catch (e) {
       // Meta was already answered with 200, so it will NOT redeliver this event:
       // a reply that still fails after the bounded retries is lost. The id is
       // released only so that an unexpected later duplicate delivery could retry.
       dedupe.release(msg.mid);
+      if (platform) platform.recordFallback(pageId == null ? null : String(pageId), false);
       log({
         event: 'send_failed',
         error: e.message,
@@ -188,6 +128,7 @@ function createApp(config, deps = {}) {
 
     try {
       if (req.method === 'GET' && url.pathname === '/') return send(200, 'ok');
+      if (platform && (await platform.http(req, res, url))) return;
 
       if (url.pathname !== '/webhook') return send(404);
 
@@ -266,7 +207,7 @@ function createApp(config, deps = {}) {
     return shutdownPromise;
   }
 
-  return { server, dedupe, REPLY_TEXT: replyText, shutdown };
+  return { server, dedupe, REPLY_TEXT: replyText, shutdown, messenger };
 }
 
 module.exports = {
